@@ -54,6 +54,22 @@ jobs:
       - name: Init Android project
         run: cargo tauri android init
 
+      # 固定 debug 签名密钥：缓存 keystore，保证每版签名一致、可覆盖安装
+      - name: Restore debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: xgit-debug-keystore-v1
+
+      - name: Generate debug keystore if missing
+        run: |
+          if [ ! -f ~/.android/debug.keystore ]; then
+            mkdir -p ~/.android
+            keytool -genkey -v -keystore ~/.android/debug.keystore -storepass android \
+              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
       # 阶段 1 先用 debug 签名跑通装机验证。
       # TODO(阶段6): 配置正式签名 keystore（GitHub Secrets 注入）后去掉 --debug。
       # tauri-action 只包装桌面 `tauri build`，不接受 --apk；安卓走官方 CLI 的 android build。
