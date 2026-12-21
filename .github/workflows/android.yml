@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-android:
@@ -66,3 +66,15 @@ jobs:
           name: xgit-arm64-debug-apk
           path: src-tauri/gen/android/app/build/outputs/apk/**/debug/*.apk
           if-no-files-found: error
+
+      # 打 tag 时把 APK 发到 GitHub Release，得到可直接下载的链接
+      - name: Publish release APK
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -1)
+          cp "$APK" "xgit-${{ github.ref_name }}.apk"
+          gh release create "${{ github.ref_name }}" "xgit-${{ github.ref_name }}.apk" \
+            --title "Xgit ${{ github.ref_name }}" \
+            --notes "阶段1骨架：GitHub 设备码登录（登录记住+静默刷新）、四标签外壳、首页示例热榜。debug 签名测试包。"
