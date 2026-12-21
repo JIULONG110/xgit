@@ -66,199 +66,160 @@ enum Tab {
     Profile,
 }
 
-// ---------- 示例数据（阶段 2 换真实抓取） ----------
-// TODO(阶段2): 首页数据改为 Rust 核心解析 github.com/trending 后经命令下发。
+// ---------- 真实数据（阶段 2：Trending 解析 + 关注动态 + Star） ----------
 
-struct Repo {
-    owner: &'static str,
-    name: &'static str,
-    desc: &'static str,
-    lang: &'static str,
-    lang_color: &'static str,
-    stars: &'static str,
-    forks: &'static str,
-    today: &'static str,
-    comments: u32,
-    tags: &'static [&'static str],
-    trend: &'static [f64],
-    trend_color: &'static str,
-    top: bool,
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TrendingRepo {
+    pub full_name: String,
+    pub description: String,
+    pub language: Option<String>,
+    pub language_color: Option<String>,
+    pub stars: u64,
+    pub forks: u64,
+    pub stars_period: u64,
 }
 
-const SAMPLE_REPOS: &[Repo] = &[
-    Repo {
-        owner: "tauri-apps",
-        name: "tauri",
-        desc: "用 Rust 构建更小、更快、更安全的跨平台桌面与移动应用。",
-        lang: "Rust",
-        lang_color: "#dea584",
-        stars: "68.2k",
-        forks: "3.1k",
-        today: "+1,842",
-        comments: 128,
-        tags: &["rust", "desktop", "cross-platform"],
-        trend: &[1.0, 1.4, 1.2, 2.2, 3.4, 4.8, 6.5, 8.0],
-        trend_color: "#f5c542",
-        top: true,
-    },
-    Repo {
-        owner: "ollama",
-        name: "ollama",
-        desc: "在本地一键运行 Llama、Mistral、Gemma 等大语言模型，简单高效。",
-        lang: "Go",
-        lang_color: "#00add8",
-        stars: "102.7k",
-        forks: "8.4k",
-        today: "+1,536",
-        comments: 96,
-        tags: &["ai", "llm", "local-llm"],
-        trend: &[1.0, 1.3, 1.6, 1.9, 2.4, 3.0, 3.8, 4.6],
-        trend_color: "#2ee6a8",
-        top: false,
-    },
-    Repo {
-        owner: "shadcn-ui",
-        name: "ui",
-        desc: "优雅可复用的 React 组件库，基于 Radix UI 与 Tailwind CSS。",
-        lang: "TypeScript",
-        lang_color: "#3178c6",
-        stars: "76.3k",
-        forks: "5.4k",
-        today: "+1,204",
-        comments: 84,
-        tags: &["react", "ui", "tailwindcss"],
-        trend: &[4.0, 3.2, 2.1, 1.4, 2.0, 3.4, 5.2, 6.8],
-        trend_color: "#5aa2ff",
-        top: false,
-    },
-    Repo {
-        owner: "langchain-ai",
-        name: "langchain",
-        desc: "构建由大语言模型驱动的应用框架，连接数据、工具与智能体。",
-        lang: "Python",
-        lang_color: "#3572a5",
-        stars: "92.8k",
-        forks: "14.7k",
-        today: "+987",
-        comments: 73,
-        tags: &["ai", "llm", "framework", "agent"],
-        trend: &[3.0, 3.4, 3.1, 3.8, 4.2, 4.6, 5.0, 5.4],
-        trend_color: "#2ee6a8",
-        top: false,
-    },
-    Repo {
-        owner: "supabase",
-        name: "supabase",
-        desc: "开源的 Firebase 替代方案，提供数据库、认证、存储与实时 API。",
-        lang: "TypeScript",
-        lang_color: "#3178c6",
-        stars: "71.8k",
-        forks: "7.2k",
-        today: "+876",
-        comments: 81,
-        tags: &["database", "postgres", "backend"],
-        trend: &[2.0, 4.6, 5.2, 5.0, 5.4, 5.2, 5.6, 5.8],
-        trend_color: "#a78bfa",
-        top: false,
-    },
-];
-
-struct ActivityItem {
-    actor: &'static str,
-    action: &'static str,
-    repo: &'static str,
-    note: &'static str,
-    time: &'static str,
+#[derive(Debug, Clone, Deserialize)]
+pub struct TrendingResult {
+    pub repos: Vec<TrendingRepo>,
+    pub cached: bool,
 }
 
-const SAMPLE_ACTIVITY: &[ActivityItem] = &[
-    ActivityItem {
-        actor: "vercel",
-        action: "发布了新版本",
-        repo: "vercel / next.js · v15.2.0",
-        note: "性能与 Turbopack 稳定性更新。",
-        time: "2 小时前",
-    },
-    ActivityItem {
-        actor: "shadcn",
-        action: "Star 了",
-        repo: "radix-ui / primitives",
-        note: "无障碍 UI 组件基元库。",
-        time: "5 小时前",
-    },
-    ActivityItem {
-        actor: "astral-sh",
-        action: "发布了新版本",
-        repo: "astral-sh / uv · 0.5.0",
-        note: "Python 包管理再提速。",
-        time: "昨天",
-    },
-];
+#[derive(Debug, Clone, Deserialize)]
+pub struct ActivityItem {
+    pub actor: String,
+    pub actor_avatar: String,
+    pub action: String,
+    pub repo: String,
+    pub note: String,
+    pub time_text: String,
+}
 
-// ---------- 小组件 ----------
-
-fn sparkline(points: &'static [f64], color: &'static str) -> impl IntoView {
-    let max = points.iter().cloned().fold(0.0_f64, f64::max);
-    let min = points.iter().cloned().fold(f64::MAX, f64::min);
-    let range = if max - min < f64::EPSILON { 1.0 } else { max - min };
-    let w = 72.0;
-    let h = 28.0;
-    let step = w / (points.len() - 1) as f64;
-    let coords: Vec<String> = points
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let x = i as f64 * step;
-            let y = h - 2.0 - (v - min) / range * (h - 4.0);
-            format!("{x:.1},{y:.1}")
-        })
-        .collect();
-    let line = coords.join(" ");
-    let area = format!("0,{h} {} {w},{h}", coords.join(" "));
-    view! {
-        <svg class="spark" viewBox="0 0 72 28" preserveAspectRatio="none">
-            <polygon points=area fill=color opacity="0.16" />
-            <polyline points=line fill="none" stroke=color stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" />
-        </svg>
+fn fmt_count(n: u64) -> String {
+    if n >= 1000 {
+        let v = n as f64 / 1000.0;
+        if v >= 100.0 {
+            format!("{v:.0}k")
+        } else {
+            format!("{v:.1}k")
+        }
+    } else {
+        n.to_string()
     }
 }
 
+fn fmt_full(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn lang_color_fallback(lang: &str) -> &'static str {
+    match lang {
+        "Rust" => "#dea584",
+        "Python" => "#3572a5",
+        "TypeScript" => "#3178c6",
+        "JavaScript" => "#f1e05a",
+        "Go" => "#00add8",
+        "Java" => "#b07219",
+        "Kotlin" => "#a97bff",
+        "Swift" => "#f05138",
+        "C" => "#555555",
+        "C++" => "#f34b7d",
+        _ => "#8b949e",
+    }
+}
+
+// ---------- 小组件 ----------
+
 #[component]
-fn RepoCard(repo: &'static Repo, starred: RwSignal<Vec<bool>>, index: usize) -> impl IntoView {
-    let is_starred = move || starred.get().get(index).copied().unwrap_or(false);
-    let toggle = move |_| {
-        starred.update(|v| {
-            if let Some(slot) = v.get_mut(index) {
-                *slot = !*slot;
-            }
-        });
+fn RepoCard(
+    repo: TrendingRepo,
+    starred_set: RwSignal<Vec<String>>,
+    period_label: &'static str,
+    top: bool,
+) -> impl IntoView {
+    let full_name = repo.full_name.clone();
+    let (owner, name) = match full_name.split_once('/') {
+        Some((o, n)) => (o.to_string(), n.to_string()),
+        None => (full_name.clone(), String::new()),
     };
-    let initial = repo.owner.chars().next().unwrap_or('?').to_uppercase().to_string();
+    let avatar_url = format!("https://github.com/{owner}.png?size=80");
+    let lang = repo.language.clone().unwrap_or_default();
+    let lang_color = repo
+        .language_color
+        .clone()
+        .unwrap_or_else(|| lang_color_fallback(&lang).to_string());
+    let is_starred = {
+        let full_name = full_name.clone();
+        move || starred_set.get().contains(&full_name)
+    };
+    let is_starred_text = {
+        let full_name = full_name.clone();
+        move || starred_set.get().contains(&full_name)
+    };
+    let toggle = {
+        let full_name = full_name.clone();
+        move |_| {
+            let now_starred = starred_set.get().contains(&full_name);
+            let full_name = full_name.clone();
+            spawn_local(async move {
+                let args = serde_json::json!({ "fullName": full_name, "starred": !now_starred });
+                if invoke::<bool>("set_star", args).await.is_ok() {
+                    starred_set.update(|v| {
+                        if now_starred {
+                            v.retain(|x| x != &full_name);
+                        } else if !v.contains(&full_name) {
+                            v.push(full_name.clone());
+                        }
+                    });
+                }
+            });
+        }
+    };
+    let open_repo = {
+        let url = format!("https://github.com/{full_name}");
+        move |_| {
+            let url = url.clone();
+            spawn_local(async move {
+                let _ = invoke::<serde_json::Value>(
+                    "plugin:opener|open_url",
+                    serde_json::json!({ "url": url }),
+                )
+                .await;
+            });
+        }
+    };
     view! {
-        <article class="repo-card">
-            {repo.top.then(|| view! { <span class="top-ribbon">"今日第一"</span> })}
+        <article class="repo-card" on:click=open_repo>
+            {top.then(|| view! { <span class="top-ribbon">"今日第一"</span> })}
             <div class="repo-main">
                 <div class="repo-head">
-                    <span class="repo-avatar">{initial}</span>
-                    <span class="repo-name">{repo.owner} " / " {repo.name}</span>
+                    <img class="repo-avatar-img" src=avatar_url alt="" />
+                    <span class="repo-name">{owner} " / " {name}</span>
                     <span class="repo-public">"· Public"</span>
                     <button class=move || if is_starred() { "star-btn starred" } else { "star-btn" } on:click=toggle>
-                        {move || if is_starred() { "★ 已 Star" } else { "☆ Star" }}
+                        {move || if is_starred_text() { "★ 已 Star" } else { "☆ Star" }}
                     </button>
                 </div>
-                <p class="repo-desc">{repo.desc}</p>
-                <div class="repo-tags">
-                    {repo.tags.iter().map(|t| view! { <span class="tag">{*t}</span> }).collect::<Vec<_>>()}
-                </div>
+                <p class="repo-desc">{repo.description.clone()}</p>
                 <div class="repo-stats">
-                    <span>"★ " {repo.stars}</span>
-                    <span>"⑂ " {repo.forks}</span>
-                    <span class="lang"><i style=format!("background:{}", repo.lang_color)></i>{repo.lang}</span>
-                    <span class="today">"▲ " {repo.today} " 今日新增"</span>
-                    <span class="comment-count">"💬 " {repo.comments}</span>
+                    <span>"★ " {fmt_count(repo.stars)}</span>
+                    <span>"⑂ " {fmt_count(repo.forks)}</span>
+                    {(!lang.is_empty()).then(|| view! {
+                        <span class="lang"><i style=format!("background:{lang_color}")></i>{lang.clone()}</span>
+                    })}
+                    {(repo.stars_period > 0).then(|| view! {
+                        <span class="today">"▲ " {fmt_full(repo.stars_period)} " " {period_label}</span>
+                    })}
                 </div>
             </div>
-            <div class="repo-trend">{sparkline(repo.trend, repo.trend_color)}</div>
         </article>
     }
 }
@@ -269,9 +230,42 @@ fn RepoCard(repo: &'static Repo, starred: RwSignal<Vec<bool>>, index: usize) -> 
 fn HomePage() -> impl IntoView {
     let period = RwSignal::new(0usize);
     let lang = RwSignal::new(0usize);
-    let starred = RwSignal::new(vec![false; SAMPLE_REPOS.len()]);
+    let repos = RwSignal::new(Vec::<TrendingRepo>::new());
+    let loading = RwSignal::new(true);
+    let error = RwSignal::new(None::<String>);
+    let cached = RwSignal::new(false);
+    let starred_set = RwSignal::new(Vec::<String>::new());
     let periods = ["今日", "本周", "本月"];
+    let period_keys = ["daily", "weekly", "monthly"];
+    let period_labels = ["今日新增", "本周新增", "本月新增"];
     let langs = ["+ 全部", "TypeScript", "Python", "Go", "Rust", "Swift", "Kotlin"];
+    let lang_keys = ["all", "typescript", "python", "go", "rust", "swift", "kotlin"];
+
+    let load = move || {
+        loading.set(true);
+        error.set(None);
+        let p = period_keys[period.get()];
+        let l = lang_keys[lang.get()];
+        spawn_local(async move {
+            let args = serde_json::json!({ "period": p, "language": l });
+            match invoke::<TrendingResult>("fetch_trending", args).await {
+                Ok(result) => {
+                    cached.set(result.cached);
+                    repos.set(result.repos);
+                }
+                Err(e) => error.set(Some(e)),
+            }
+            loading.set(false);
+        });
+    };
+    // 首次加载 + 已 Star 集合
+    load();
+    spawn_local(async move {
+        if let Ok(starred) = invoke::<Vec<TrendingRepo>>("fetch_starred", serde_json::json!({})).await {
+            starred_set.set(starred.iter().map(|r| r.full_name.clone()).collect());
+        }
+    });
+
     view! {
         <section class="page">
             <header class="home-header">
@@ -279,18 +273,24 @@ fn HomePage() -> impl IntoView {
                     <h1 class="wordmark"><span class="x-mark">"X"</span>"git"</h1>
                     <p class="subtitle">"每日热门 · 发现优质开源"</p>
                 </div>
-                <button class="icon-btn" aria-label="搜索">"⌕"</button>
+                <button class="icon-btn" aria-label="刷新" on:click=move |_| load()>"↻"</button>
             </header>
             <div class="overview-strip">
                 <span class="flame">"🔥"</span>
-                <span>"今日 " <b>"25"</b> " 个热门仓库 · 新增星标 " <b>"18.2k"</b></span>
+                {move || {
+                    let list = repos.get();
+                    let total: u64 = list.iter().map(|r| r.stars_period).sum();
+                    view! {
+                        <span>{periods[period.get()]} " " <b>{list.len()}</b> " 个热门仓库 · 新增星标 " <b>{fmt_count(total)}</b></span>
+                    }
+                }}
                 <span class="overview-arrow">"↗"</span>
             </div>
             <div class="segmented">
                 {periods.iter().enumerate().map(|(i, p)| view! {
                     <button
                         class=move || if period.get() == i { "seg active" } else { "seg" }
-                        on:click=move |_| period.set(i)
+                        on:click=move |_| { period.set(i); load(); }
                     >{*p}</button>
                 }).collect::<Vec<_>>()}
             </div>
@@ -298,14 +298,16 @@ fn HomePage() -> impl IntoView {
                 {langs.iter().enumerate().map(|(i, l)| view! {
                     <button
                         class=move || if lang.get() == i { "chip active" } else { "chip" }
-                        on:click=move |_| lang.set(i)
+                        on:click=move |_| { lang.set(i); load(); }
                     >{*l}</button>
                 }).collect::<Vec<_>>()}
             </div>
-            <p class="sample-note">"示例数据 · 阶段 2 接入真实 Trending"</p>
+            {move || cached.get().then(|| view! { <p class="sample-note">"网络不通，正在显示离线缓存"</p> })}
+            {move || loading.get().then(|| view! { <p class="loading-note">"正在拉取 GitHub 热榜…"</p> })}
+            {move || error.get().map(|e| view! { <p class="login-error">{e}</p> })}
             <div class="repo-list">
-                {SAMPLE_REPOS.iter().enumerate().map(|(i, r)| view! {
-                    <RepoCard repo=r starred=starred index=i />
+                {move || repos.get().into_iter().enumerate().map(|(i, r)| view! {
+                    <RepoCard repo=r starred_set=starred_set period_label=period_labels[period.get()] top={i == 0 && period.get() == 0} />
                 }).collect::<Vec<_>>()}
             </div>
         </section>
@@ -314,26 +316,34 @@ fn HomePage() -> impl IntoView {
 
 #[component]
 fn ActivityPage() -> impl IntoView {
+    let items = RwSignal::new(Vec::<ActivityItem>::new());
+    let loading = RwSignal::new(true);
+    let error = RwSignal::new(None::<String>);
+    spawn_local(async move {
+        match invoke::<Vec<ActivityItem>>("fetch_activity", serde_json::json!({})).await {
+            Ok(list) => items.set(list),
+            Err(e) => error.set(Some(e)),
+        }
+        loading.set(false);
+    });
     view! {
         <section class="page">
             <h1 class="page-title">"动态"</h1>
-            <div class="chip-row">
-                <button class="chip active">"全部"</button>
-                <button class="chip">"发版"</button>
-                <button class="chip">"关注"</button>
-            </div>
-            <p class="sample-note">"示例数据 · 阶段 4 接入关注动态"</p>
+            {move || loading.get().then(|| view! { <p class="loading-note">"正在拉取关注动态…"</p> })}
+            {move || error.get().map(|e| view! { <p class="login-error">{e}</p> })}
+            {move || (!loading.get() && items.get().is_empty() && error.get().is_none()).then(|| view! {
+                <p class="loading-note">"暂无动态，关注一些开发者后这里会有更新"</p>
+            })}
             <div class="activity-list">
-                {SAMPLE_ACTIVITY.iter().map(|a| view! {
+                {move || items.get().into_iter().map(|a| view! {
                     <article class="activity-card">
                         <div class="activity-head">
-                            <span class="repo-avatar">{a.actor.chars().next().unwrap_or('?').to_uppercase().to_string()}</span>
-                            <span class="activity-actor">{a.actor}</span>
-                            <span class="activity-action">{a.action}</span>
-                            <span class="activity-time">{a.time}</span>
+                            <img class="repo-avatar-img" src=a.actor_avatar.clone() alt="" />
+                            <span class="activity-actor">{a.actor.clone()}</span>
+                            <span class="activity-action">{a.action.clone()}</span>
+                            <span class="activity-time">{a.time_text.clone()}</span>
                         </div>
-                        <div class="activity-repo">{a.repo}</div>
-                        <p class="activity-note">{a.note}</p>
+                        <div class="activity-repo">{a.repo.clone()}{(!a.note.is_empty()).then(|| view! { <span class="activity-note-inline">" · " {a.note.clone()}</span> })}</div>
                     </article>
                 }).collect::<Vec<_>>()}
             </div>
@@ -343,15 +353,31 @@ fn ActivityPage() -> impl IntoView {
 
 #[component]
 fn FavoritesPage() -> impl IntoView {
-    let starred = RwSignal::new(vec![true; SAMPLE_REPOS.len()]);
+    let repos = RwSignal::new(Vec::<TrendingRepo>::new());
+    let loading = RwSignal::new(true);
+    let error = RwSignal::new(None::<String>);
+    let starred_set = RwSignal::new(Vec::<String>::new());
+    spawn_local(async move {
+        match invoke::<Vec<TrendingRepo>>("fetch_starred", serde_json::json!({})).await {
+            Ok(list) => {
+                starred_set.set(list.iter().map(|r| r.full_name.clone()).collect());
+                repos.set(list);
+            }
+            Err(e) => error.set(Some(e)),
+        }
+        loading.set(false);
+    });
     view! {
         <section class="page">
-            <h1 class="page-title">"收藏" <span class="count-badge">"5"</span></h1>
-            <div class="search-field">"搜索收藏的仓库…"</div>
-            <p class="sample-note">"示例数据 · 阶段 5 接入本地收藏"</p>
+            <h1 class="page-title">"收藏" <span class="count-badge">{move || repos.get().len()}</span></h1>
+            {move || loading.get().then(|| view! { <p class="loading-note">"正在拉取我的 Star…"</p> })}
+            {move || error.get().map(|e| view! { <p class="login-error">{e}</p> })}
+            {move || (!loading.get() && repos.get().is_empty() && error.get().is_none()).then(|| view! {
+                <p class="loading-note">"还没有 Star 过仓库，去首页点 Star 吧"</p>
+            })}
             <div class="repo-list">
-                {SAMPLE_REPOS.iter().enumerate().map(|(i, r)| view! {
-                    <RepoCard repo=r starred=starred index=i />
+                {move || repos.get().into_iter().map(|r| view! {
+                    <RepoCard repo=r starred_set=starred_set period_label="" top=false />
                 }).collect::<Vec<_>>()}
             </div>
         </section>
@@ -361,6 +387,12 @@ fn FavoritesPage() -> impl IntoView {
 #[component]
 fn ProfilePage(user: UserInfo, auth: RwSignal<AuthState>) -> impl IntoView {
     let display_name = user.name.clone().unwrap_or_else(|| user.login.clone());
+    let star_count = RwSignal::new(None::<usize>);
+    spawn_local(async move {
+        if let Ok(list) = invoke::<Vec<TrendingRepo>>("fetch_starred", serde_json::json!({})).await {
+            star_count.set(Some(list.len()));
+        }
+    });
     let logout = move |_| {
         spawn_local(async move {
             let _ = invoke::<serde_json::Value>("logout", serde_json::json!({})).await;
@@ -379,19 +411,17 @@ fn ProfilePage(user: UserInfo, auth: RwSignal<AuthState>) -> impl IntoView {
                     </div>
                 </div>
                 <div class="profile-stats">
-                    <div><b>"12"</b><span>"收藏"</span></div>
-                    <div><b>"48"</b><span>"Star 过"</span></div>
-                    <div><b>"5"</b><span>"评论"</span></div>
+                    <div><b>{move || star_count.get().map(|n| n.to_string()).unwrap_or_else(|| "–".to_string())}</b><span>"Star 过"</span></div>
                 </div>
             </div>
             <nav class="menu-list">
-                <button class="menu-item"><span>"我的收藏"</span><span class="menu-count">"12 ›"</span></button>
+                <button class="menu-item"><span>"我的收藏"</span><span class="menu-count">{move || star_count.get().map(|n| format!("{n} ›")).unwrap_or_else(|| "›".to_string())}</span></button>
                 <button class="menu-item"><span>"历史榜单"</span><span>"›"</span></button>
                 <button class="menu-item"><span>"关注动态"</span><span>"›"</span></button>
                 <button class="menu-item"><span>"设置"</span><span>"›"</span></button>
             </nav>
             <button class="logout-btn" on:click=logout>"退出登录"</button>
-            <p class="version">"Xgit v0.1.0 · 阶段 1"</p>
+            <p class="version">"Xgit v0.2.0 · 阶段 2"</p>
         </section>
     }
 }

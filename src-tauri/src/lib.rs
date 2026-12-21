@@ -276,6 +276,355 @@ fn logout(app: AppHandle) {
     clear_token(&app);
 }
 
+// ---------- 阶段 2：真实数据（Trending 解析 + 关注动态 + Star） ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TrendingRepo {
+    pub full_name: String,
+    pub description: String,
+    pub language: Option<String>,
+    pub language_color: Option<String>,
+    pub stars: u64,
+    pub forks: u64,
+    pub stars_period: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrendingResult {
+    pub repos: Vec<TrendingRepo>,
+    pub cached: bool,
+}
+
+fn find_from(s: &str, needle: &str, from: usize) -> Option<usize> {
+    s[from..].find(needle).map(|i| i + from)
+}
+
+fn between<'a>(s: &'a str, start_needle: &str, end_needle: &str) -> Option<&'a str> {
+    let a = s.find(start_needle)? + start_needle.len();
+    let b = find_from(s, end_needle, a)?;
+    Some(&s[a..b])
+}
+
+fn strip_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn clean_text(s: &str) -> String {
+    let unescaped = s
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
+    strip_tags(&unescaped)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_count(s: &str) -> u64 {
+    let t: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    t.parse().unwrap_or(0)
+}
+
+fn link_count(article: &str, suffix: &str) -> u64 {
+    if let Some(pos) = article.find(suffix) {
+        if let Some(gt) = find_from(article, ">", pos) {
+            if let Some(end) = find_from(article, "</a>", gt) {
+                return parse_count(&clean_text(&article[gt + 1..end]));
+            }
+        }
+    }
+    0
+}
+
+fn parse_trending(html: &str) -> Vec<TrendingRepo> {
+    let mut repos = Vec::new();
+    let marker = "<article class=\"Box-row\">";
+    let mut pos = 0;
+    while let Some(start) = find_from(html, marker, pos) {
+        let end = find_from(html, "</article>", start).unwrap_or(html.len());
+        let a = &html[start..end];
+        pos = end;
+        let full_name = match between(a, "<h2", "</h2>").and_then(|h| between(h, "href=\"/", "\"")) {
+            Some(n) => n.trim().to_string(),
+            None => continue,
+        };
+        if full_name.matches('/').count() != 1 {
+            continue;
+        }
+        let description = between(a, "<p class=\"col-9", "</p>")
+            .and_then(|p| p.find('>').map(|i| clean_text(&p[i + 1..])))
+            .unwrap_or_default();
+        let language = between(a, "itemprop=\"programmingLanguage\">", "</span>")
+            .map(clean_text)
+            .filter(|l| !l.is_empty());
+        let language_color = between(a, "repo-language-color\" style=\"background-color: ", "\"")
+            .map(|c| c.trim().to_string());
+        repos.push(TrendingRepo {
+            full_name,
+            description,
+            language,
+            language_color,
+            stars: link_count(a, "/stargazers\""),
+            forks: link_count(a, "/forks\""),
+            stars_period: between(a, "float-sm-right\">", "</span>")
+                .map(|t| parse_count(&clean_text(t)))
+                .unwrap_or(0),
+        });
+    }
+    repos
+}
+
+const CACHE_FILE: &str = "cache.json";
+
+fn cache_get(app: &AppHandle, key: &str) -> Option<Vec<TrendingRepo>> {
+    let store = app.store(CACHE_FILE).ok()?;
+    let value = store.get(key)?;
+    serde_json::from_value(value).ok()
+}
+
+fn cache_set(app: &AppHandle, key: &str, repos: &[TrendingRepo]) {
+    if let Ok(store) = app.store(CACHE_FILE) {
+        if let Ok(value) = serde_json::to_value(repos) {
+            store.set(key, value);
+            let _ = store.save();
+        }
+    }
+}
+
+/// 拉取 GitHub Trending（无官方 API，解析官方页面）。网络失败时返回离线缓存。
+#[tauri::command]
+async fn fetch_trending(
+    app: AppHandle,
+    period: String,
+    language: String,
+) -> Result<TrendingResult, String> {
+    let period = match period.as_str() {
+        "weekly" | "monthly" => period.as_str(),
+        _ => "daily",
+    };
+    let lang_path = if language.is_empty() || language == "all" {
+        String::new()
+    } else {
+        format!("/{}", language.to_lowercase())
+    };
+    let url = format!("https://github.com/trending{lang_path}?since={period}");
+    let cache_key = format!("trending:{period}:{language}");
+    let client = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let fetched = async {
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("请求 Trending 失败：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("GitHub 返回 {}", resp.status()));
+        }
+        let html = resp.text().await.map_err(|e| format!("读取页面失败：{e}"))?;
+        let repos = parse_trending(&html);
+        if repos.is_empty() {
+            return Err("解析 Trending 失败（页面结构可能变了）".to_string());
+        }
+        Ok(repos)
+    }
+    .await;
+    match fetched {
+        Ok(repos) => {
+            cache_set(&app, &cache_key, &repos);
+            Ok(TrendingResult { repos, cached: false })
+        }
+        Err(e) => match cache_get(&app, &cache_key) {
+            Some(repos) => Ok(TrendingResult { repos, cached: true }),
+            None => Err(e),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActivityItem {
+    pub actor: String,
+    pub actor_avatar: String,
+    pub action: String,
+    pub repo: String,
+    pub note: String,
+    pub time_text: String,
+}
+
+fn relative_time(created_at: &str) -> String {
+    // 解析 RFC3339（2026-12-21T09:00:00Z）为 Unix 秒（不处理时区偏移，GitHub 返回 Z）
+    let parse = |s: &str| -> Option<i64> {
+        let (date, time) = s.split_once('T')?;
+        let mut d = date.split('-');
+        let (y, mo, da) = (
+            d.next()?.parse::<i64>().ok()?,
+            d.next()?.parse::<i64>().ok()?,
+            d.next()?.parse::<i64>().ok()?,
+        );
+        let t = time.trim_end_matches('Z');
+        let mut tp = t.split(':');
+        let (h, mi, sec) = (
+            tp.next()?.parse::<i64>().ok()?,
+            tp.next()?.parse::<i64>().ok()?,
+            tp.next()?.parse::<i64>().ok()?,
+        );
+        // days since epoch（Howard Hinnant 算法）
+        let yy = if mo <= 2 { y - 1 } else { y };
+        let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+        let yoe = yy - era * 400;
+        let mp = (mo + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + da - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146097 + doe - 719468;
+        Some(days * 86400 + h * 3600 + mi * 60 + sec)
+    };
+    let Some(ts) = parse(created_at) else {
+        return String::new();
+    };
+    let diff = (now_unix() - ts).max(0);
+    if diff < 3600 {
+        format!("{} 分钟前", (diff / 60).max(1))
+    } else if diff < 86400 {
+        format!("{} 小时前", diff / 3600)
+    } else if diff < 86400 * 30 {
+        format!("{} 天前", diff / 86400)
+    } else {
+        format!("{} 个月前", diff / (86400 * 30))
+    }
+}
+
+/// 关注动态：当前用户 received_events。
+#[tauri::command]
+async fn fetch_activity(app: AppHandle) -> Result<Vec<ActivityItem>, String> {
+    let token = load_token(&app).ok_or("未登录")?;
+    let client = http_client()?;
+    let resp = client
+        .get(format!(
+            "https://api.github.com/users/{}/received_events?per_page=30",
+            token.login
+        ))
+        .bearer_auth(&token.access_token)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("请求动态失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub 返回 {}", resp.status()));
+    }
+    let events: Vec<serde_json::Value> = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析动态失败：{e}"))?;
+    let mut items = Vec::new();
+    for ev in events {
+        let ty = ev["type"].as_str().unwrap_or("");
+        let payload = &ev["payload"];
+        let (action, note) = match ty {
+            "WatchEvent" => ("Star 了".to_string(), String::new()),
+            "ForkEvent" => ("Fork 了".to_string(), String::new()),
+            "CreateEvent" => match payload["ref_type"].as_str() {
+                Some("repository") => ("创建了仓库".to_string(), String::new()),
+                Some("tag") => (
+                    "创建了标签".to_string(),
+                    payload["ref"].as_str().unwrap_or("").to_string(),
+                ),
+                _ => ("创建了分支".to_string(), String::new()),
+            },
+            "PushEvent" => ("推送了代码".to_string(), String::new()),
+            "ReleaseEvent" => (
+                "发布了新版本".to_string(),
+                payload["release"]["tag_name"].as_str().unwrap_or("").to_string(),
+            ),
+            "IssuesEvent" => ("提了 Issue".to_string(), String::new()),
+            "IssueCommentEvent" => ("评论了 Issue".to_string(), String::new()),
+            "PullRequestEvent" => ("提了 PR".to_string(), String::new()),
+            "PublicEvent" => ("公开了仓库".to_string(), String::new()),
+            "MemberEvent" => ("添加了协作者".to_string(), String::new()),
+            _ => continue,
+        };
+        items.push(ActivityItem {
+            actor: ev["actor"]["login"].as_str().unwrap_or("").to_string(),
+            actor_avatar: ev["actor"]["avatar_url"].as_str().unwrap_or("").to_string(),
+            action,
+            repo: ev["repo"]["name"].as_str().unwrap_or("").to_string(),
+            note,
+            time_text: relative_time(ev["created_at"].as_str().unwrap_or("")),
+        });
+    }
+    Ok(items)
+}
+
+/// 我的 Star 列表（收藏页数据源）。
+#[tauri::command]
+async fn fetch_starred(app: AppHandle) -> Result<Vec<TrendingRepo>, String> {
+    let token = load_token(&app).ok_or("未登录")?;
+    let client = http_client()?;
+    let resp = client
+        .get("https://api.github.com/user/starred?per_page=50&sort=created&direction=desc")
+        .bearer_auth(&token.access_token)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("请求收藏失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub 返回 {}", resp.status()));
+    }
+    let repos: Vec<serde_json::Value> = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析收藏失败：{e}"))?;
+    Ok(repos
+        .iter()
+        .map(|r| TrendingRepo {
+            full_name: r["full_name"].as_str().unwrap_or("").to_string(),
+            description: r["description"].as_str().unwrap_or("").to_string(),
+            language: r["language"].as_str().map(|s| s.to_string()),
+            language_color: None,
+            stars: r["stargazers_count"].as_u64().unwrap_or(0),
+            forks: r["forks_count"].as_u64().unwrap_or(0),
+            stars_period: 0,
+        })
+        .collect())
+}
+
+/// 给仓库 Star / 取消 Star。
+#[tauri::command]
+async fn set_star(app: AppHandle, full_name: String, starred: bool) -> Result<bool, String> {
+    let token = load_token(&app).ok_or("未登录")?;
+    let client = http_client()?;
+    let url = format!("https://api.github.com/user/starred/{full_name}");
+    let req = if starred {
+        client.put(&url)
+    } else {
+        client.delete(&url)
+    };
+    let resp = req
+        .bearer_auth(&token.access_token)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Star 操作失败：{e}"))?;
+    if resp.status().is_success() {
+        Ok(starred)
+    } else {
+        Err(format!("GitHub 返回 {}", resp.status()))
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -285,7 +634,11 @@ pub fn run() {
             auth_status,
             start_device_login,
             complete_device_login,
-            logout
+            logout,
+            fetch_trending,
+            fetch_activity,
+            fetch_starred,
+            set_star
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
