@@ -29,6 +29,12 @@ pub struct UserInfo {
     pub login: String,
     pub avatar_url: String,
     pub name: Option<String>,
+    #[serde(default)]
+    pub followers: u64,
+    #[serde(default)]
+    pub following: u64,
+    #[serde(default)]
+    pub public_repos: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +171,9 @@ async fn auth_status(app: AppHandle) -> Option<UserInfo> {
             login: token.login.clone(),
             avatar_url: String::new(),
             name: None,
+            followers: 0,
+            following: 0,
+            public_repos: 0,
         }),
     }
 }
@@ -287,6 +296,12 @@ pub struct TrendingRepo {
     pub stars: u64,
     pub forks: u64,
     pub stars_period: u64,
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub trend: Vec<u64>,
+    #[serde(default)]
+    pub starred_text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,6 +397,7 @@ fn parse_trending(html: &str) -> Vec<TrendingRepo> {
             stars_period: between(a, "float-sm-right\">", "</span>")
                 .map(|t| parse_count(&clean_text(t)))
                 .unwrap_or(0),
+            ..Default::default()
         });
     }
     repos
@@ -401,6 +417,122 @@ fn cache_set(app: &AppHandle, key: &str, repos: &[TrendingRepo]) {
             store.set(key, value);
             let _ = store.save();
         }
+    }
+}
+
+/// 今天的日期字符串（UTC），用于每日快照去重。
+fn today_string() -> String {
+    let days = now_unix().div_euclid(86400);
+    // civil from days（Howard Hinnant 算法）
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// 给仓库补 topics（带本地缓存）和星标趋势（每日快照积累）。
+async fn enrich_repos(app: &AppHandle, repos: &mut [TrendingRepo], record_snapshot: bool) {
+    let token = load_token(app);
+    let client = match http_client() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let today = today_string();
+    let store = app.store(CACHE_FILE).ok();
+    // topics：先查缓存，缺的并行拉
+    let mut missing: Vec<String> = Vec::new();
+    for r in repos.iter_mut() {
+        let key = format!("topics:{}", r.full_name);
+        if let Some(topics) = store
+            .as_ref()
+            .and_then(|s| s.get(&key))
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+        {
+            r.topics = topics;
+        } else {
+            missing.push(r.full_name.clone());
+        }
+    }
+    if let Some(token) = &token {
+        let mut set = tokio::task::JoinSet::new();
+        for name in missing {
+            let client = client.clone();
+            let access = token.access_token.clone();
+            set.spawn(async move {
+                let resp = client
+                    .get(format!("https://api.github.com/repos/{name}"))
+                    .bearer_auth(&access)
+                    .header("Accept", "application/vnd.github+json")
+                    .send()
+                    .await
+                    .ok()?;
+                let v: serde_json::Value = resp.json().await.ok()?;
+                let topics: Vec<String> = v["topics"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|t| t.as_str().map(|s| s.to_string()))
+                            .take(3)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some((name, topics))
+            });
+        }
+        let mut fetched: Vec<(String, Vec<String>)> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Some(pair)) = joined {
+                fetched.push(pair);
+            }
+        }
+        for r in repos.iter_mut() {
+            if let Some((_, topics)) = fetched.iter().find(|(n, _)| n == &r.full_name) {
+                r.topics = topics.clone();
+                if let Some(s) = &store {
+                    if let Ok(v) = serde_json::to_value(topics) {
+                        s.set(format!("topics:{}", r.full_name), v);
+                    }
+                }
+            }
+        }
+        if let Some(s) = &store {
+            let _ = s.save();
+        }
+    }
+    // 趋势：每日快照（同一天只记一次），不足 2 点时用周期增量补两点
+    if let Some(s) = &store {
+        for r in repos.iter_mut() {
+            let key = format!("snap:{}", r.full_name);
+            let mut snaps: Vec<(String, u64)> = s
+                .get(&key)
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            if record_snapshot && snaps.last().map(|(d, _)| d.as_str()) != Some(today.as_str()) {
+                snaps.push((today.clone(), r.stars));
+                if snaps.len() > 30 {
+                    snaps.drain(..snaps.len() - 30);
+                }
+                if let Ok(v) = serde_json::to_value(&snaps) {
+                    s.set(&key, v);
+                }
+            }
+            let mut trend: Vec<u64> = snaps.iter().map(|(_, v)| *v).collect();
+            if trend.len() < 2 {
+                trend = vec![r.stars.saturating_sub(r.stars_period), r.stars];
+            }
+            if trend.len() > 8 {
+                trend = trend[trend.len() - 8..].to_vec();
+            }
+            r.trend = trend;
+        }
+        let _ = s.save();
     }
 }
 
@@ -444,7 +576,8 @@ async fn fetch_trending(
     }
     .await;
     match fetched {
-        Ok(repos) => {
+        Ok(mut repos) => {
+            enrich_repos(&app, &mut repos, period == "daily").await;
             cache_set(&app, &cache_key, &repos);
             Ok(TrendingResult { repos, cached: false })
         }
@@ -463,6 +596,8 @@ pub struct ActivityItem {
     pub repo: String,
     pub note: String,
     pub time_text: String,
+    pub kind: String,    // release / star / other
+    pub version: String, // 发版时的版本号
 }
 
 fn relative_time(created_at: &str) -> String {
@@ -533,27 +668,31 @@ async fn fetch_activity(app: AppHandle) -> Result<Vec<ActivityItem>, String> {
     for ev in events {
         let ty = ev["type"].as_str().unwrap_or("");
         let payload = &ev["payload"];
-        let (action, note) = match ty {
-            "WatchEvent" => ("Star 了".to_string(), String::new()),
-            "ForkEvent" => ("Fork 了".to_string(), String::new()),
+        let (action, note, kind, version) = match ty {
+            "WatchEvent" => ("Star 了".to_string(), String::new(), "star", String::new()),
+            "ForkEvent" => ("Fork 了".to_string(), String::new(), "other", String::new()),
             "CreateEvent" => match payload["ref_type"].as_str() {
-                Some("repository") => ("创建了仓库".to_string(), String::new()),
+                Some("repository") => ("创建了仓库".to_string(), String::new(), "other", String::new()),
                 Some("tag") => (
                     "创建了标签".to_string(),
                     payload["ref"].as_str().unwrap_or("").to_string(),
+                    "other",
+                    String::new(),
                 ),
-                _ => ("创建了分支".to_string(), String::new()),
+                _ => ("创建了分支".to_string(), String::new(), "other", String::new()),
             },
-            "PushEvent" => ("推送了代码".to_string(), String::new()),
+            "PushEvent" => ("推送了代码".to_string(), String::new(), "other", String::new()),
             "ReleaseEvent" => (
                 "发布了新版本".to_string(),
+                payload["release"]["name"].as_str().unwrap_or("").to_string(),
+                "release",
                 payload["release"]["tag_name"].as_str().unwrap_or("").to_string(),
             ),
-            "IssuesEvent" => ("提了 Issue".to_string(), String::new()),
-            "IssueCommentEvent" => ("评论了 Issue".to_string(), String::new()),
-            "PullRequestEvent" => ("提了 PR".to_string(), String::new()),
-            "PublicEvent" => ("公开了仓库".to_string(), String::new()),
-            "MemberEvent" => ("添加了协作者".to_string(), String::new()),
+            "IssuesEvent" => ("提了 Issue".to_string(), String::new(), "other", String::new()),
+            "IssueCommentEvent" => ("评论了 Issue".to_string(), String::new(), "other", String::new()),
+            "PullRequestEvent" => ("提了 PR".to_string(), String::new(), "other", String::new()),
+            "PublicEvent" => ("公开了仓库".to_string(), String::new(), "other", String::new()),
+            "MemberEvent" => ("添加了协作者".to_string(), String::new(), "other", String::new()),
             _ => continue,
         };
         items.push(ActivityItem {
@@ -563,6 +702,8 @@ async fn fetch_activity(app: AppHandle) -> Result<Vec<ActivityItem>, String> {
             repo: ev["repo"]["name"].as_str().unwrap_or("").to_string(),
             note,
             time_text: relative_time(ev["created_at"].as_str().unwrap_or("")),
+            kind: kind.to_string(),
+            version,
         });
     }
     Ok(items)
@@ -576,29 +717,51 @@ async fn fetch_starred(app: AppHandle) -> Result<Vec<TrendingRepo>, String> {
     let resp = client
         .get("https://api.github.com/user/starred?per_page=50&sort=created&direction=desc")
         .bearer_auth(&token.access_token)
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", "application/vnd.github.star+json")
         .send()
         .await
         .map_err(|e| format!("请求收藏失败：{e}"))?;
     if !resp.status().is_success() {
         return Err(format!("GitHub 返回 {}", resp.status()));
     }
-    let repos: Vec<serde_json::Value> = resp
+    let items: Vec<serde_json::Value> = resp
         .json()
         .await
         .map_err(|e| format!("解析收藏失败：{e}"))?;
-    Ok(repos
+    let mut repos: Vec<TrendingRepo> = items
         .iter()
-        .map(|r| TrendingRepo {
-            full_name: r["full_name"].as_str().unwrap_or("").to_string(),
-            description: r["description"].as_str().unwrap_or("").to_string(),
-            language: r["language"].as_str().map(|s| s.to_string()),
-            language_color: None,
-            stars: r["stargazers_count"].as_u64().unwrap_or(0),
-            forks: r["forks_count"].as_u64().unwrap_or(0),
-            stars_period: 0,
+        .map(|item| {
+            let r = &item["repo"];
+            let starred_at = item["starred_at"].as_str().unwrap_or("");
+            let rel = relative_time(starred_at);
+            TrendingRepo {
+                full_name: r["full_name"].as_str().unwrap_or("").to_string(),
+                description: r["description"].as_str().unwrap_or("").to_string(),
+                language: r["language"].as_str().map(|s| s.to_string()),
+                language_color: None,
+                stars: r["stargazers_count"].as_u64().unwrap_or(0),
+                forks: r["forks_count"].as_u64().unwrap_or(0),
+                stars_period: 0,
+                topics: r["topics"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|t| t.as_str().map(|s| s.to_string()))
+                            .take(3)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                trend: Vec::new(),
+                starred_text: if rel.is_empty() {
+                    String::new()
+                } else {
+                    format!("{rel}收藏")
+                },
+            }
         })
-        .collect())
+        .collect();
+    enrich_repos(&app, &mut repos, false).await;
+    Ok(repos)
 }
 
 /// 给仓库 Star / 取消 Star。
