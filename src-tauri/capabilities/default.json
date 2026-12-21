@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Xgit default capability","identifier":"default","permissions":["core:default","store:default"],"windows":["main"]}

@@ -1,0 +1,12 @@
+# Rust / Trunk
+/target
+/dist
+/src-tauri/target
+/src-tauri/gen
+
+# Tauri
+/src-tauri/gen/schemas
+
+# Misc
+.DS_Store
+*.log
