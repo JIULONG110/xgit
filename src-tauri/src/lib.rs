@@ -5,7 +5,7 @@ use tauri_plugin_store::StoreExt;
 
 // GitHub OAuth App「Xgit」的 Client ID（公开标识符，设备码流程不需要 client_secret）。
 // 应用侧已开启令牌过期 + 刷新，登录实现含 refresh_token 静默刷新（见 refresh_access_token）。
-const CLIENT_ID: &str = "Ov23li8z1A10y1UbgkZy";
+const CLIENT_ID: &str = "Ov23li8z1A1OylUbgkZy";
 const SCOPE: &str = "read:user public_repo";
 
 const STORE_FILE: &str = "auth.json";
