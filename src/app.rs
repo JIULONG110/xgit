@@ -434,14 +434,29 @@ fn LoginPage(auth: RwSignal<AuthState>) -> impl IntoView {
             <h1 class="login-title">"Xgit"</h1>
             <p class="login-sub">"刷 GitHub 每日热门"</p>
             {move || match device.get() {
-                Some(code) => view! {
+                Some(code) => {
+                    let uri = code.verification_uri.clone();
+                    let uri_btn = uri.clone();
+                    let open_browser = move |_| {
+                        let uri = uri_btn.clone();
+                        spawn_local(async move {
+                            let _ = invoke::<serde_json::Value>(
+                                "plugin:opener|open_url",
+                                serde_json::json!({ "url": uri }),
+                            )
+                            .await;
+                        });
+                    };
+                    view! {
                     <div class="device-box">
                         <p>"在浏览器打开"</p>
-                        <p class="device-uri">{code.verification_uri.clone()}</p>
+                        <p class="device-uri">{uri}</p>
+                        <button class="login-btn" on:click=open_browser>"打开浏览器授权"</button>
                         <p>"输入下面的代码完成授权："</p>
                         <p class="device-code">{code.user_code.clone()}</p>
                         <p class="waiting">"等待授权中… 授权后自动进入首页"</p>
                     </div>
+                    }
                 }.into_any(),
                 None => view! {
                     <button class="login-btn" on:click=start disabled=move || busy.get()>

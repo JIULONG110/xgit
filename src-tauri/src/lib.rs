@@ -208,7 +208,8 @@ async fn complete_device_login(
             return Err("设备码已过期，请重新获取".to_string());
         }
         tokio::time::sleep(Duration::from_secs(wait)).await;
-        let resp = client
+        // 网络抖动不中断登录：请求或解析失败就等下一轮继续轮询，直到设备码过期。
+        let resp = match client
             .post("https://github.com/login/oauth/access_token")
             .header("Accept", "application/json")
             .form(&[
@@ -218,21 +219,41 @@ async fn complete_device_login(
             ])
             .send()
             .await
-            .map_err(|e| format!("轮询令牌失败：{e}"))?;
-        let body: TokenResponse = resp
-            .json()
-            .await
-            .map_err(|e| format!("解析令牌结果失败：{e}"))?;
+        {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let body: TokenResponse = match resp.json().await {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
         if let Some(access) = body.access_token {
-            let user = fetch_user(&access).await?;
-            let token = StoredToken {
-                access_token: access,
+            // 授权已成功：先落盘令牌，再拉用户信息（重试 3 次）。
+            // 拉取失败也不丢登录：令牌已保存，重开 App 会由 auth_status 补拉。
+            let mut token = StoredToken {
+                access_token: access.clone(),
                 refresh_token: body.refresh_token,
                 expires_at: body.expires_in.map(|s| now_unix() + s),
-                login: user.login.clone(),
+                login: String::new(),
             };
             save_token(&app, &token)?;
-            return Ok(user);
+            let mut last_err = String::new();
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                match fetch_user(&access).await {
+                    Ok(user) => {
+                        token.login = user.login.clone();
+                        let _ = save_token(&app, &token);
+                        return Ok(user);
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            return Err(format!(
+                "授权成功，但获取用户信息失败（{last_err}）。令牌已保存，请重开 App"
+            ));
         }
         match body.error.as_deref() {
             Some("authorization_pending") => {}
@@ -259,6 +280,7 @@ fn logout(app: AppHandle) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::default().build())
+        .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             auth_status,
             start_device_login,
