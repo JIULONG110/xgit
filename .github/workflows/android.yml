@@ -81,11 +81,41 @@ jobs:
               -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      # 显式指定 debug 签名用上面这把固定密钥（AGP 默认路径不一定是 ~/.android，
+      # 之前每版签名都变就是因为 AGP 自己另生成了一把）
+      - name: Pin debug signing config
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          s = p.read_text()
+          block = '''
+              signingConfigs {
+                  getByName("debug") {
+                      storeFile = file(System.getProperty("user.home") + "/.android/debug.keystore")
+                      storePassword = "android"
+                      keyAlias = "androiddebugkey"
+                      keyPassword = "android"
+                  }
+              }
+          '''
+          assert "signingConfigs" not in s, "template already has signingConfigs"
+          s = s.replace("android {", "android {" + block, 1)
+          p.write_text(s)
+          print("signing config pinned")
+          PY
+
       # 阶段 1 先用 debug 签名跑通装机验证。
       # TODO(阶段6): 配置正式签名 keystore（GitHub Secrets 注入）后去掉 --debug。
       # tauri-action 只包装桌面 `tauri build`，不接受 --apk；安卓走官方 CLI 的 android build。
       - name: Build Android APK (arm64, debug-signed)
         run: cargo tauri android build --debug --apk --target aarch64
+
+      # 把签名指纹打进日志，方便确认每版签名一致
+      - name: Print signing cert
+        run: |
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -1)
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$APK" | grep -i "SHA-256"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
