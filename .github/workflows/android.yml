@@ -54,6 +54,12 @@ jobs:
       - name: Init Android project
         run: cargo tauri android init
 
+      # android init 生成的是模板默认图标，手动覆盖为 Xgit 设计图标
+      - name: Apply Xgit icons
+        run: |
+          cp -r src-tauri/icons/android/mipmap-* src-tauri/gen/android/app/src/main/res/
+          cp src-tauri/icons/android/values/ic_launcher_background.xml src-tauri/gen/android/app/src/main/res/values/
+
       # 固定 debug 签名密钥：缓存 keystore，保证每版签名一致、可覆盖安装
       - name: Restore debug keystore
         uses: actions/cache@v4
