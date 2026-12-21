@@ -24,11 +24,12 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # 显式列包：默认包列表含已下线的 'tools'，会让 sdkmanager 失败
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.0.12077973"
 
-      - name: Install Android platform and NDK
-        run: |
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+      - name: Set NDK_HOME
+        run: echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
 
       - name: Setup Rust with Android target
         uses: dtolnay/rust-toolchain@stable
